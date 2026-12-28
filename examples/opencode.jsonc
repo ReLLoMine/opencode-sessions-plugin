@@ -1,0 +1,21 @@
+{
+  "$schema": "https://opencode.ai/config.json",
+  "plugins": [
+    {
+      "package": "/absolute/path/to/opencode-sessions-plugin",
+      "options": {
+        // Optional: override OpenCode SQLite DB (default: OPENCODE_DATA_DIR / XDG_DATA_HOME /
+        // %LOCALAPPDATA% / ~/.local/share/opencode/opencode.db).
+        // "sessionsDb": "~/.local/share/opencode/opencode.db",
+        "defaultLimit": 20,
+        "maxLimit": 100,
+        // Notebook lives inside the project directory (default ".tools"):
+        "notebookDir": ".tools",
+        // Project registry roots: immediate subdirectories are projects (default ["~/Workplace"]).
+        // Can also be set via env OPENCODE_SESSIONS_ROOTS (colon-separated on Linux/macOS,
+        // semicolon-separated on Windows), e.g. "~/Workplace:~/Projects".
+        "projectRoots": ["~/Workplace"]
+      }
+    }
+  ]
+}

@@ -1,0 +1,37 @@
+{
+  "name": "opencode-sessions-plugin",
+  "version": "0.1.0",
+  "description": "OpenCode V2 session delegator plugin: list/prompt/status across sessions + project/session notebook (who is doing what)",
+  "type": "module",
+  "exports": {
+    ".": "./src/index.ts"
+  },
+  "scripts": {
+    "test": "node --experimental-transform-types --test test/sessions_core.test.ts test/sessions_plugin.test.ts",
+    "typecheck": "tsc --noEmit"
+  },
+  "devDependencies": {
+    "@opencode/plugin": "2.6.7",
+    "@types/node": "^24.0.0",
+    "typescript": "^5.9.0"
+  },
+  "engines": {
+    "node": ">=22.7"
+  },
+  "license": "MIT",
+  "author": "ReLLoMine",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/ReLLoMine/opencode-sessions-plugin.git"
+  },
+  "homepage": "https://github.com/ReLLoMine/opencode-sessions-plugin#readme",
+  "keywords": [
+    "opencode",
+    "opencode-plugin",
+    "sessions",
+    "delegation",
+    "session-manager",
+    "notebook",
+    "sqlite"
+  ]
+}
