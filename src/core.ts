@@ -1,4 +1,13 @@
-import { existsSync, mkdirSync, readdirSync, readFileSync, statSync, writeFileSync } from "node:fs";
+import {
+  existsSync,
+  mkdirSync,
+  readdirSync,
+  readFileSync,
+  renameSync,
+  statSync,
+  unlinkSync,
+  writeFileSync,
+} from "node:fs";
 import type { Dirent } from "node:fs";
 import { homedir } from "node:os";
 import { dirname, isAbsolute, join, resolve } from "node:path";
@@ -35,6 +44,12 @@ export interface SessionsPluginOptions {
   apiFetchLimit?: number;
   /** Notebook directory inside the project (default ".tools"). */
   notebookDir?: string;
+  /** Registry file for sessions delegated via sessions_prompt (default <notebookDir>/agent-sessions.json). */
+  agentSessionsFile?: string;
+  /** TTL for delegated-session registry entries in ms (default 7 days; 0 disables TTL). */
+  agentSessionsTtlMs?: number | string;
+  /** Max entries kept in the delegated-session registry (default 500). */
+  agentSessionsMax?: number | string;
   /** Directories whose immediate subdirectories are registered projects (default ~/Workplace). */
   projectRoots?: string[] | string;
   /** Alias for projectRoots. */
@@ -548,6 +563,8 @@ export function formatPromptResult(result: PromptResult): string {
     );
     if (parts.length) lines.push(`inbox: ${parts.join(" ")}`);
   }
+  if (result.delegatedRegistry) lines.push(`delegated-registry: ${result.delegatedRegistry}`);
+  if (result.delegatedWarning) lines.push(`warning: ${result.delegatedWarning}`);
   return lines.join("\n");
 }
 
@@ -593,6 +610,10 @@ export interface PromptResult {
   candidates: SessionSummary[];
   delivery: "steer" | "default";
   inbox?: { id?: string; type?: string; delivery?: string };
+  /** Registry file updated to mark the target session as delegated by the agent. */
+  delegatedRegistry?: string;
+  /** Non-fatal warning when the registry could not be written (the prompt was still sent). */
+  delegatedWarning?: string;
 }
 
 export interface PromptInput extends ResolveInput {
@@ -638,6 +659,15 @@ export async function promptSession(
   const payload = buildPromptPayload(summary.id, text, steer);
   const res = await sessionApi.prompt(payload);
 
+  // Prompt succeeded: record the target session as delegated by the agent.
+  let delegatedRegistry: string | undefined;
+  let delegatedWarning: string | undefined;
+  try {
+    delegatedRegistry = markAgentSession(ctx, options, summary, home);
+  } catch (e) {
+    delegatedWarning = `failed to record delegated session: ${errorMessage(e)}`;
+  }
+
   const inbox: NonNullable<PromptResult["inbox"]> = {};
   if (res && typeof res === "object") {
     const r = res as Record<string, unknown>;
@@ -652,6 +682,8 @@ export async function promptSession(
     candidates: choice.candidates,
     delivery: steer ? "steer" : "default",
     ...(Object.keys(inbox).length ? { inbox } : {}),
+    ...(delegatedRegistry ? { delegatedRegistry } : {}),
+    ...(delegatedWarning ? { delegatedWarning } : {}),
   };
 }
 
@@ -783,6 +815,179 @@ export function resolveNotebookPaths(
     jsonPath: join(dir, "sessions-notebook.json"),
     mdPath: join(dir, "sessions-notebook.md"),
   };
+}
+
+// ------------------------------------------- delegated agent sessions registry
+
+export const AGENT_SESSIONS_TTL_MS = 7 * 24 * 60 * 60 * 1000;
+export const AGENT_SESSIONS_MAX = 500;
+
+export interface AgentSessionEntry {
+  updatedAt: number;
+  title?: string;
+  directory?: string;
+  count?: number;
+}
+
+export interface AgentSessionsRegistry {
+  version: 1;
+  updatedAt: number;
+  sessions: Record<string, AgentSessionEntry>;
+}
+
+export function emptyAgentSessions(): AgentSessionsRegistry {
+  return { version: 1, updatedAt: 0, sessions: {} };
+}
+
+/** Resolve the delegated-session registry path: option agentSessionsFile or <notebookDir>/agent-sessions.json. */
+export function resolveAgentSessionsPath(
+  projectDir: string,
+  options: SessionsPluginOptions = {},
+  home: string = homedir(),
+): string {
+  const base = oneLine(projectDir) || process.cwd();
+  const explicit = typeof options.agentSessionsFile === "string" ? options.agentSessionsFile.trim() : "";
+  if (explicit) return resolveUserPath(explicit, base, home) || join(base, "agent-sessions.json");
+  return join(resolveNotebookPaths(base, options, home).dir, "agent-sessions.json");
+}
+
+export function resolveAgentSessionsTtlMs(options: SessionsPluginOptions = {}): number {
+  const raw = options.agentSessionsTtlMs;
+  if (raw === undefined || raw === null || (typeof raw === "string" && !raw.trim())) return AGENT_SESSIONS_TTL_MS;
+  const n = Number(raw);
+  return Number.isFinite(n) && n >= 0 ? n : AGENT_SESSIONS_TTL_MS;
+}
+
+export function resolveAgentSessionsMax(options: SessionsPluginOptions = {}): number {
+  const raw = options.agentSessionsMax;
+  if (raw === undefined || raw === null || (typeof raw === "string" && !raw.trim())) return AGENT_SESSIONS_MAX;
+  const n = Number(raw);
+  return Number.isFinite(n) && n >= 1 ? Math.floor(n) : AGENT_SESSIONS_MAX;
+}
+
+function normalizeAgentSessionEntry(raw: unknown): AgentSessionEntry | undefined {
+  if (typeof raw === "number") {
+    const t = normalizeTs(raw);
+    return t !== undefined ? { updatedAt: t } : undefined;
+  }
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return undefined;
+  const r = raw as Record<string, unknown>;
+  const updatedAt = normalizeTs(r.updatedAt);
+  if (updatedAt === undefined) return undefined;
+  const entry: AgentSessionEntry = { updatedAt };
+  const title = oneLine(r.title);
+  if (title) entry.title = title;
+  const directory = oneLine(r.directory);
+  if (directory) entry.directory = directory;
+  const count = Number(r.count);
+  if (Number.isFinite(count) && count >= 1) entry.count = Math.floor(count);
+  return entry;
+}
+
+export function normalizeAgentSessionsRegistry(raw: unknown): AgentSessionsRegistry {
+  const out = emptyAgentSessions();
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return out;
+  const r = raw as Record<string, unknown>;
+  const topUpdatedAt = normalizeTs(r.updatedAt);
+  if (topUpdatedAt !== undefined) out.updatedAt = topUpdatedAt;
+  const src = r.sessions;
+  if (!src || typeof src !== "object" || Array.isArray(src)) return out;
+  for (const [key, value] of Object.entries(src as Record<string, unknown>)) {
+    const id = oneLine(key);
+    if (!id) continue;
+    const entry = normalizeAgentSessionEntry(value);
+    if (entry) out.sessions[id] = entry;
+  }
+  return out;
+}
+
+/** Drop expired entries (updatedAt older than ttlMs; ttl 0 = no TTL) and keep at most max newest entries. */
+export function pruneAgentSessionsRegistry(
+  raw: unknown,
+  now: number = Date.now(),
+  ttlMs: number = AGENT_SESSIONS_TTL_MS,
+  max: number = AGENT_SESSIONS_MAX,
+): AgentSessionsRegistry {
+  const data = normalizeAgentSessionsRegistry(raw);
+  const ttl = Number.isFinite(ttlMs) && ttlMs >= 0 ? ttlMs : AGENT_SESSIONS_TTL_MS;
+  const cap = Number.isFinite(max) && max >= 1 ? Math.floor(max) : AGENT_SESSIONS_MAX;
+  const entries = Object.entries(data.sessions).filter(([, entry]) => ttl === 0 || now - entry.updatedAt <= ttl);
+  entries.sort((a, b) => b[1].updatedAt - a[1].updatedAt || a[0].localeCompare(b[0]));
+  const sessions: Record<string, AgentSessionEntry> = {};
+  for (const [id, entry] of entries.slice(0, cap)) sessions[id] = entry;
+  return { version: 1, updatedAt: data.updatedAt, sessions };
+}
+
+export function mergeAgentSessionRegistry(
+  previous: unknown,
+  session: { id: string; title?: string; directory?: string },
+  now: number = Date.now(),
+  ttlMs: number = AGENT_SESSIONS_TTL_MS,
+  max: number = AGENT_SESSIONS_MAX,
+): AgentSessionsRegistry {
+  const id = oneLine(session.id);
+  if (!id) throw new Error("session id is required to mark a delegated session");
+  const prev = pruneAgentSessionsRegistry(previous, now, ttlMs, max);
+  const old = prev.sessions[id];
+  const entry: AgentSessionEntry = {
+    updatedAt: now,
+    ...(oneLine(session.title) ? { title: oneLine(session.title) } : {}),
+    ...(oneLine(session.directory) ? { directory: oneLine(session.directory) } : {}),
+    ...(old?.count ? { count: old.count + 1 } : { count: 1 }),
+  };
+  prev.sessions[id] = entry;
+  const pruned = pruneAgentSessionsRegistry(prev, now, ttlMs, max);
+  pruned.updatedAt = now;
+  return pruned;
+}
+
+/** Read registry tolerantly for writing (missing/corrupt file => empty registry). */
+export function readAgentSessionsFile(filePath: string): AgentSessionsRegistry {
+  if (!existsSync(filePath)) return emptyAgentSessions();
+  try {
+    return normalizeAgentSessionsRegistry(JSON.parse(readFileSync(filePath, "utf8")));
+  } catch {
+    return emptyAgentSessions();
+  }
+}
+
+/** Write registry atomically via temp file + rename in the same directory. */
+export function writeAgentSessionsFileAtomic(filePath: string, data: AgentSessionsRegistry): void {
+  const dir = dirname(filePath);
+  mkdirSync(dir, { recursive: true });
+  const tmp = join(
+    dir,
+    `.agent-sessions.${process.pid}.${Date.now()}.${Math.random().toString(36).slice(2)}.tmp`,
+  );
+  try {
+    writeFileSync(tmp, JSON.stringify(normalizeAgentSessionsRegistry(data), null, 2) + "\n", "utf8");
+    renameSync(tmp, filePath);
+  } catch (e) {
+    try {
+      unlinkSync(tmp);
+    } catch {
+      // ignore cleanup error
+    }
+    throw e;
+  }
+}
+
+/** Mark sessionID as delegated by the agent (called after a successful sessions_prompt). */
+export function markAgentSession(
+  ctx: SessionsContextLike | undefined,
+  options: SessionsPluginOptions = {},
+  session: { id: string; title?: string; directory?: string },
+  home: string = homedir(),
+  now: number = Date.now(),
+): string {
+  const projectDir = oneLine(ctx?.location?.directory) || process.cwd();
+  const filePath = resolveAgentSessionsPath(projectDir, options, home);
+  const ttl = resolveAgentSessionsTtlMs(options);
+  const max = resolveAgentSessionsMax(options);
+  const prev = readAgentSessionsFile(filePath);
+  const next = mergeAgentSessionRegistry(prev, session, now, ttl, max);
+  writeAgentSessionsFileAtomic(filePath, next);
+  return filePath;
 }
 
 export function parseRootsList(raw: string, platform: string = process.platform): string[] {

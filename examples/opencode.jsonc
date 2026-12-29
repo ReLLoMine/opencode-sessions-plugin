@@ -11,6 +11,11 @@
         "maxLimit": 100,
         // Notebook lives inside the project directory (default ".tools"):
         "notebookDir": ".tools",
+        // Delegated-sessions registry written after successful sessions_prompt
+        // (default: <notebookDir>/agent-sessions.json; TTL 7 days, max 500):
+        // "agentSessionsFile": ".tools/agent-sessions.json",
+        // "agentSessionsTtlMs": 604800000,
+        // "agentSessionsMax": 500,
         // Project registry roots: immediate subdirectories are projects (default ["~/Workplace"]).
         // Can also be set via env OPENCODE_SESSIONS_ROOTS (colon-separated on Linux/macOS,
         // semicolon-separated on Windows), e.g. "~/Workplace:~/Projects".

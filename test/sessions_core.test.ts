@@ -1,9 +1,11 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
+  AGENT_SESSIONS_MAX,
+  AGENT_SESSIONS_TTL_MS,
   buildPromptPayload,
   defaultOpenCodeDbPath,
   deriveActivity,
@@ -14,6 +16,8 @@ import {
   formatPromptResult,
   formatStatusResult,
   formatTs,
+  markAgentSession,
+  mergeAgentSessionRegistry,
   mergeNotebook,
   notebookHints,
   normalizeApiSession,
@@ -23,8 +27,10 @@ import {
   normalizePathForMatch,
   normalizeTs,
   parseRootsList,
+  readAgentSessionsFile,
   readNotebookFile,
   renderNotebookMarkdown,
+  resolveAgentSessionsPath,
   resolveNotebookPaths,
   resolveProject,
   resolveProjectRoots,
@@ -465,4 +471,60 @@ test("core: resolveProject exact/partial/ambiguous/not found", () => {
   assert.throws(() => resolveProject(projects, "proj"), (e: any) => /multiple projects match/.test(e.message) && /proj-alpha/.test(e.message) && /proj-beta/.test(e.message));
   assert.throws(() => resolveProject(projects, "missing"), (e: any) => /project not found/.test(e.message) && /proj-alpha/.test(e.message));
   assert.throws(() => resolveProject(projects, ""), /project is required/);
+});
+
+test("core: delegated agent sessions registry normalizes, prunes by TTL/max and merges atomically", () => {
+  const dir = mkdtempSync(join(tmpdir(), "sessions-delegated-"));
+  try {
+    const now = 1_700_000_000_000;
+    assert.equal(resolveAgentSessionsPath("/p/pilot", { notebookDir: ".tg-agent" }), join("/p/pilot", ".tg-agent", "agent-sessions.json"));
+    assert.equal(
+      resolveAgentSessionsPath("/p/pilot", { notebookDir: ".tg-agent", agentSessionsFile: "custom/list.json" }),
+      join("/p/pilot", "custom", "list.json"),
+    );
+    assert.equal(
+      resolveAgentSessionsPath("/p/pilot", { agentSessionsFile: "/abs/agent-sessions.json" }),
+      "/abs/agent-sessions.json",
+    );
+
+    // merge creates/updates an entry, increments count and keeps title/directory
+    let reg = mergeAgentSessionRegistry(undefined, { id: "ses_a", title: " Task A ", directory: "/p/a" }, now, AGENT_SESSIONS_TTL_MS, AGENT_SESSIONS_MAX);
+    assert.equal(reg.updatedAt, now);
+    assert.equal(reg.sessions.ses_a.updatedAt, now);
+    assert.equal(reg.sessions.ses_a.title, "Task A");
+    assert.equal(reg.sessions.ses_a.directory, "/p/a");
+    assert.equal(reg.sessions.ses_a.count, 1);
+    reg = mergeAgentSessionRegistry(reg, { id: "ses_a" }, now + 1000, AGENT_SESSIONS_TTL_MS, AGENT_SESSIONS_MAX);
+    assert.equal(reg.sessions.ses_a.count, 2);
+    assert.equal(reg.sessions.ses_a.updatedAt, now + 1000);
+
+    // TTL prunes old entries on merge; fresh entry stays
+    reg.sessions.old = { updatedAt: now - AGENT_SESSIONS_TTL_MS - 1 };
+    reg = mergeAgentSessionRegistry(reg, { id: "ses_b" }, now + 2000, AGENT_SESSIONS_TTL_MS, AGENT_SESSIONS_MAX);
+    assert.equal("old" in reg.sessions, false);
+    assert.ok(reg.sessions.ses_a && reg.sessions.ses_b);
+
+    // max keeps only the newest entries
+    const many: any = { version: 1, updatedAt: now, sessions: {} };
+    for (let i = 0; i < 5; i++) many.sessions[`s${i}`] = { updatedAt: now - i * 1000 };
+    const capped = mergeAgentSessionRegistry(many, { id: "newest" }, now + 1000, AGENT_SESSIONS_TTL_MS, 3);
+    assert.deepEqual(Object.keys(capped.sessions).sort(), ["newest", "s0", "s1"]);
+
+    // file write/read + custom file path via markAgentSession
+    const file = join(dir, "proj", ".tg-agent", "agent-sessions.json");
+    markAgentSession({ location: { directory: join(dir, "proj") } }, { notebookDir: ".tg-agent" }, { id: "ses_x", title: "X" }, dir, now);
+    assert.match(readFileSync(file, "utf8"), /"ses_x"/);
+    const readBack = readAgentSessionsFile(file);
+    assert.equal(readBack.sessions.ses_x.title, "X");
+    assert.ok(readBack.sessions.ses_x.updatedAt > 0);
+
+    // corrupt file is tolerated by the writer (does not crash sessions_prompt) and overwritten cleanly
+    writeFileSync(file, "{ broken", "utf8");
+    markAgentSession({ location: { directory: join(dir, "proj") } }, { notebookDir: ".tg-agent" }, { id: "ses_y" }, dir, now + 10);
+    const healed = JSON.parse(readFileSync(file, "utf8"));
+    assert.deepEqual(Object.keys(healed.sessions), ["ses_y"]);
+    assert.equal(readAgentSessionsFile(join(dir, "missing.json")).sessions && Object.keys(readAgentSessionsFile(join(dir, "missing.json")).sessions).length, 0);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
 });

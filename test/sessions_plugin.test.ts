@@ -1,6 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import sessionsPlugin from "../src/index.ts";
@@ -623,6 +623,87 @@ test("plugin: notebook set_session resolves explicit sessionID via ctx.session.g
     assert.equal(rec.title, "API-only session");
     assert.equal(rec.role, "researcher");
     assert.ok(saved.projects.some((p: any) => p.name === "proj-z"));
+  } finally {
+    rmSync(base, { recursive: true, force: true });
+  }
+});
+
+test("plugin: sessions_prompt marks target session in agent-sessions.json after success only", async () => {
+  const base = mkdtempSync(join(tmpdir(), "sessions-delegated-plugin-"));
+  try {
+    const projectDir = join(base, "pilot");
+    mkdirSync(projectDir, { recursive: true });
+    const calls = { prompt: 0 };
+    let failPromptFor = "";
+    const { tools } = await setupPlugin(
+      { sessionsDb: join(base, "missing.db"), notebookDir: ".tg-agent", projectRoots: [join(base, "no-roots")] },
+      projectDir,
+      {
+        get: async ({ sessionID }: any) => {
+          if (sessionID === "ses_missing") throw new Error("not found");
+          return {
+            id: sessionID,
+            title: `Session ${sessionID}`,
+            location: { directory: join(base, "Workplace", "proj-a") },
+            time: { created: BASE, updated: BASE + 100 },
+          };
+        },
+        prompt: async (input: any) => {
+          calls.prompt++;
+          if (input.sessionID === failPromptFor) throw new Error("prompt rejected");
+          return { id: "m1", type: "user", delivery: input.delivery };
+        },
+      },
+    );
+    const registry = join(projectDir, ".tg-agent", "agent-sessions.json");
+
+    const res = await runTool(tools, "prompt", { sessionID: "ses_target", text: "go" });
+    assert.match(res, new RegExp(`^prompted: ses_target$`, "m"));
+    assert.ok(res.includes(`delegated-registry: ${registry}`));
+    assert.ok(existsSync(registry));
+    let data = JSON.parse(readFileSync(registry, "utf8"));
+    assert.equal(data.version, 1);
+    assert.equal(data.sessions.ses_target.title, "Session ses_target");
+    assert.equal(data.sessions.ses_target.directory, join(base, "Workplace", "proj-a"));
+    assert.equal(data.sessions.ses_target.count, 1);
+    const firstUpdated = data.sessions.ses_target.updatedAt;
+
+    // second prompt to same session updates updatedAt and count
+    await new Promise((r) => setTimeout(r, 5));
+    await runTool(tools, "prompt", { sessionID: "ses_target", text: "again", steer: false });
+    data = JSON.parse(readFileSync(registry, "utf8"));
+    assert.equal(data.sessions.ses_target.count, 2);
+    assert.ok(data.sessions.ses_target.updatedAt >= firstUpdated);
+
+    // failed prompt (no get / rejected prompt) must not be recorded
+    await assert.rejects(runTool(tools, "prompt", { sessionID: "ses_missing", text: "hi" }), /session not found/);
+    failPromptFor = "ses_rejected";
+    await assert.rejects(runTool(tools, "prompt", { sessionID: "ses_rejected", text: "hi" }), /prompt rejected/);
+    data = JSON.parse(readFileSync(registry, "utf8"));
+    assert.equal("ses_missing" in data.sessions, false);
+    assert.equal("ses_rejected" in data.sessions, false);
+    assert.equal(calls.prompt, 3); // target, target, rejected (missing fails before prompt)
+
+    // no temp files left after atomic writes
+    assert.deepEqual(
+      readdirSync(join(projectDir, ".tg-agent")).filter((n) => n.endsWith(".tmp")),
+      [],
+    );
+
+    // custom agentSessionsFile option overrides the default location
+    const custom = join(base, "custom", "delegated.json");
+    const alt = await setupPlugin(
+      { sessionsDb: join(base, "missing.db"), agentSessionsFile: custom },
+      projectDir,
+      {
+        get: async ({ sessionID }: any) => ({ id: sessionID, title: "Alt", location: { directory: projectDir }, time: { updated: BASE } }),
+        prompt: async () => ({ id: "m2", type: "user" }),
+      },
+    );
+    await runTool(alt.tools, "prompt", { sessionID: "ses_alt", text: "go" });
+    assert.ok(existsSync(custom));
+    assert.ok(JSON.parse(readFileSync(custom, "utf8")).sessions.ses_alt);
+    assert.equal("ses_alt" in JSON.parse(readFileSync(registry, "utf8")).sessions, false);
   } finally {
     rmSync(base, { recursive: true, force: true });
   }

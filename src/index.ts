@@ -87,7 +87,9 @@ export default Plugin.define({
           "multiple matches return an error listing candidates unless pick (1-based index among title matches sorted " +
           "newest-updated first, same numbering as sessions_list) is given. The session is validated with ctx.session.get " +
           "before calling ctx.session.prompt. steer default true sends delivery:'steer' (like opencode run --session); " +
-          "steer=false omits delivery and lets OpenCode use its normal default. Returns immediately after enqueueing; " +
+          "steer=false omits delivery and lets OpenCode use its normal default. On success records the target session " +
+          "in the delegated-sessions registry (<notebookDir>/agent-sessions.json, option agentSessionsFile) so tg-agent " +
+          "knows it is an agent-owned session. Returns immediately after enqueueing; " +
           "use sessions_status to inspect the target session.",
         input: {
           type: "object",

@@ -78,6 +78,29 @@ enqueued/accepted; it does not wait for the turn to finish. Check `sessions_stat
 On success it prints the target id/title/directory, resolution mode, delivery mode, and returned
 inbox message id/type/delivery.
 
+**Delegated-session registry.** After `ctx.session.prompt` succeeds, the resolved target `sessionID`
+(including when the target was found by `title`/`pick`) is recorded in
+`<project>/<notebookDir>/agent-sessions.json` (override with `agentSessionsFile`). The file is written
+atomically (temp file + rename) and has the shape:
+
+```json
+{
+  "version": 1,
+  "updatedAt": 1767000000000,
+  "sessions": {
+    "ses_target": { "updatedAt": 1767000000000, "title": "Task", "directory": "/p/proj", "count": 1 }
+  }
+}
+```
+
+Entries are pruned on every write: records older than `agentSessionsTtlMs` (default 7 days;
+`0` disables TTL) are removed and at most `agentSessionsMax` (default 500) newest records are kept.
+Failed prompts (validation, missing session, rejected `ctx.session.prompt`) do not write anything.
+A registry write failure does not fail the already-sent prompt: the tool adds a `warning:` line.
+On success the output contains `delegated-registry: <path>`. `opencode-tg-agent` reads the same
+file (option `delegatedSessionsFile`, default `<project>/.tg-agent/agent-sessions.json` when
+`notebookDir` is `.tg-agent`) to allow permission/form cards for delegated sessions.
+
 ### `sessions_status`
 
 Calls `ctx.session.get({sessionID})` and prints id, title, directory, created/updated, derived
@@ -174,6 +197,10 @@ Add the plugin to your project's `.opencode/opencode.jsonc` (see `examples/openc
         "maxLimit": 100,
         "notebookDir": ".tools",
         "projectRoots": ["~/Workplace"]
+        // Delegated sessions registry (default: <notebookDir>/agent-sessions.json):
+        // "agentSessionsFile": ".tools/agent-sessions.json",
+        // "agentSessionsTtlMs": 604800000,
+        // "agentSessionsMax": 500,
         // "sessionsDb": "~/.local/share/opencode/opencode.db"
       }
     }
@@ -190,6 +217,9 @@ Add the plugin to your project's `.opencode/opencode.jsonc` (see `examples/openc
 | `maxLimit` | `100` | Upper bound for `limit`; also notebook session fetch limit |
 | `apiFetchLimit` | `500` | Max rows fetched via `ctx.session.list` pagination fallback |
 | `notebookDir` | `.tools` | Notebook directory inside the project (JSON + generated MD) |
+| `agentSessionsFile` | `<notebookDir>/agent-sessions.json` | Delegated-sessions registry marked after successful `sessions_prompt`; `~` expanded, relative resolves against project dir |
+| `agentSessionsTtlMs` | `604800000` (7 дней) | TTL записей реестра делегированных сессий; `0` отключает TTL |
+| `agentSessionsMax` | `500` | Максимум записей в реестре (старые вытесняются) |
 | `projectRoots` / `roots` | `["~/Workplace"]` | Project registry roots; `projectRoots` wins over `roots`, both win over env |
 
 ### Environment
@@ -266,11 +296,13 @@ npm run typecheck # tsc --noEmit
 
 - `test/sessions_core.test.ts` covers pure logic: DB path resolution, timestamp normalization,
   API/DB session mapping, filters/sorting/limits, title/pick resolution and errors, activity
-  derivation, formatting, notebook paths/roots scanning/merge/render/resolveProject.
+  derivation, formatting, notebook paths/roots scanning/merge/render/resolveProject, and
+  delegated-sessions registry normalize/prune/merge/atomic write.
 - `test/sessions_plugin.test.ts` exercises the real plugin `setup` with a fake `ctx.tool`/`ctx.session`
   and a temporary SQLite `session_v2` fixture: list from DB, API fallback and pagination guard,
-  prompt validation/delivery modes, status, notebook refresh/set/show, persistence, annotation in
-  list/status/prompt errors, and note preservation across refresh. No real OpenCode DB is used.
+  prompt validation/delivery modes, delegated-session registry writing (success only, custom path),
+  status, notebook refresh/set/show, persistence, annotation in list/status/prompt errors, and note
+  preservation across refresh. No real OpenCode DB is used.
 
 ## License
 
