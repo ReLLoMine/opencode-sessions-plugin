@@ -657,15 +657,31 @@ export async function promptSession(
 
   const { summary } = await fetchSessionInfo(sessionApi, choice.session.id);
   const payload = buildPromptPayload(summary.id, text, steer);
-  const res = await sessionApi.prompt(payload);
 
-  // Prompt succeeded: record the target session as delegated by the agent.
+  // Mark the target as delegated BEFORE prompting (a permission request may arrive immediately),
+  // and roll the registry file back atomically if ctx.session.prompt fails.
+  const projectDir = oneLine(ctx?.location?.directory) || process.cwd();
+  const registryFile = resolveAgentSessionsPath(projectDir, options, home);
+  const registrySnapshot = snapshotAgentSessionsFile(registryFile);
   let delegatedRegistry: string | undefined;
   let delegatedWarning: string | undefined;
   try {
     delegatedRegistry = markAgentSession(ctx, options, summary, home);
   } catch (e) {
     delegatedWarning = `failed to record delegated session: ${errorMessage(e)}`;
+  }
+  let res: unknown;
+  try {
+    res = await sessionApi.prompt(payload);
+  } catch (e) {
+    if (delegatedRegistry) {
+      try {
+        restoreAgentSessionsSnapshot(registryFile, registrySnapshot);
+      } catch {
+        // best-effort rollback; keep the original prompt error
+      }
+    }
+    throw e;
   }
 
   const inbox: NonNullable<PromptResult["inbox"]> = {};
@@ -972,7 +988,30 @@ export function writeAgentSessionsFileAtomic(filePath: string, data: AgentSessio
   }
 }
 
-/** Mark sessionID as delegated by the agent (called after a successful sessions_prompt). */
+export interface AgentSessionsSnapshot {
+  existed: boolean;
+  registry: AgentSessionsRegistry;
+}
+
+/** Snapshot the registry before a delegated prompt so it can be rolled back on prompt failure. */
+export function snapshotAgentSessionsFile(filePath: string): AgentSessionsSnapshot {
+  return { existed: existsSync(filePath), registry: readAgentSessionsFile(filePath) };
+}
+
+/** Atomically restore a snapshot (delete the file if it did not exist before). */
+export function restoreAgentSessionsSnapshot(filePath: string, snapshot: AgentSessionsSnapshot): void {
+  if (!snapshot.existed) {
+    try {
+      if (existsSync(filePath)) unlinkSync(filePath);
+    } catch {
+      // ignore
+    }
+    return;
+  }
+  writeAgentSessionsFileAtomic(filePath, snapshot.registry);
+}
+
+/** Mark sessionID as delegated by the agent (called before sessions_prompt; rolled back on failure). */
 export function markAgentSession(
   ctx: SessionsContextLike | undefined,
   options: SessionsPluginOptions = {},

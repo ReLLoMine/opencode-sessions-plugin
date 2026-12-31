@@ -1,6 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import sessionsPlugin from "../src/index.ts";
@@ -704,6 +704,67 @@ test("plugin: sessions_prompt marks target session in agent-sessions.json after 
     assert.ok(existsSync(custom));
     assert.ok(JSON.parse(readFileSync(custom, "utf8")).sessions.ses_alt);
     assert.equal("ses_alt" in JSON.parse(readFileSync(registry, "utf8")).sessions, false);
+  } finally {
+    rmSync(base, { recursive: true, force: true });
+  }
+});
+
+test("plugin: sessions_prompt marks registry before prompt and rolls back on failure", async () => {
+  const base = mkdtempSync(join(tmpdir(), "sessions-pre-mark-"));
+  try {
+    const projectDir = join(base, "pilot");
+    mkdirSync(projectDir, { recursive: true });
+    const registry = join(projectDir, ".tg-agent", "agent-sessions.json");
+    mkdirSync(join(projectDir, ".tg-agent"), { recursive: true });
+    writeFileSync(
+      registry,
+      JSON.stringify({ version: 1, updatedAt: 1, sessions: { ses_prev: { updatedAt: Date.now(), count: 1 } } }),
+      "utf8",
+    );
+    let seenDuringPrompt = "";
+    const { tools } = await setupPlugin(
+      { sessionsDb: join(base, "missing.db"), notebookDir: ".tg-agent", projectRoots: [join(base, "no-roots")] },
+      projectDir,
+      {
+        get: async ({ sessionID }: any) => ({
+          id: sessionID,
+          title: `Session ${sessionID}`,
+          location: { directory: projectDir },
+          time: { updated: BASE },
+        }),
+        prompt: async (input: any) => {
+          seenDuringPrompt = readFileSync(registry, "utf8");
+          if (input.sessionID === "ses_fail") throw new Error("prompt rejected");
+          return { id: "m1", type: "user", delivery: input.delivery };
+        },
+      },
+    );
+
+    await runTool(tools, "prompt", { sessionID: "ses_new", text: "go" });
+    const seen = JSON.parse(seenDuringPrompt);
+    assert.ok(seen.sessions.ses_new, "delegated session must be recorded before ctx.session.prompt runs");
+    assert.ok(seen.sessions.ses_prev, "previous registry entries preserved");
+
+    await assert.rejects(runTool(tools, "prompt", { sessionID: "ses_fail", text: "go" }), /prompt rejected/);
+    const afterFail = JSON.parse(readFileSync(registry, "utf8"));
+    assert.ok(afterFail.sessions.ses_new);
+    assert.ok(afterFail.sessions.ses_prev);
+    assert.equal("ses_fail" in afterFail.sessions, false, "failed prompt must roll the registry back");
+
+    // When the registry file did not exist before a failed prompt, rollback removes it.
+    const fresh = join(base, "fresh-registry.json");
+    const alt = await setupPlugin(
+      { sessionsDb: join(base, "missing.db"), agentSessionsFile: fresh },
+      projectDir,
+      {
+        get: async ({ sessionID }: any) => ({ id: sessionID, title: "Alt", location: { directory: projectDir }, time: { updated: BASE } }),
+        prompt: async () => {
+          throw new Error("fresh prompt rejected");
+        },
+      },
+    );
+    await assert.rejects(runTool(alt.tools, "prompt", { sessionID: "ses_fail2", text: "go" }), /fresh prompt rejected/);
+    assert.equal(existsSync(fresh), false);
   } finally {
     rmSync(base, { recursive: true, force: true });
   }
