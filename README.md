@@ -50,6 +50,7 @@ Sends a prompt into an **existing** session (never creates one) using `ctx.sessi
 { "title": "Telegram Agent", "text": "Status update?", "steer": true }
 { "sessionID": "ses_d5660ec47ffeEv933yh9NbkG7X", "text": "Continue", "steer": false }
 { "title": "Deploy", "pick": 2, "text": "Ship it" }
+{ "sessionID": "ses_d5660ec47ffeEv933yh9NbkG7X", "text": "Continue", "notify": false }  // no completion watcher
 ```
 
 Target resolution order:
@@ -77,6 +78,29 @@ is built as:
 enqueued/accepted; it does not wait for the turn to finish. Check `sessions_status` afterwards.
 On success it prints the target id/title/directory, resolution mode, delivery mode, and returned
 inbox message id/type/delivery.
+
+**Completion watcher (notify the calling session).** Unless disabled, `sessions_prompt` remembers
+the calling tool-context `sessionID` (initiator) and the target `sessionID`, and starts a background
+watcher (in-memory + persisted in `<notebookDir>/session-watchers.json`, option `watchersFile`).
+The watcher polls `ctx.session.get` every `watchIntervalMs` (default 20 s):
+- waits until the target becomes **busy** after the prompt, then waits until it is **idle** again
+  (completion is also detected when `idle >= promptedAt` or the idle/outcome changed compared with
+  the baseline taken before prompting, so a fast busy→idle transition between polls is not missed);
+- an already-idle target that has not started yet does **not** trigger a premature notification;
+- after `watchTimeoutMs` (default 2 hours) it sends one timeout notice
+  (`Не дождался завершения делегированной сессии …`);
+- on completion sends one prompt into the initiator session (via `ctx.session.prompt`):
+  `[sessions] Делегированная сессия «<title>» (<id>) завершила работу: outcome=<succeeded|...>. Проверь результат (sessions_status) и реши, что сообщить в чат.`
+  (title is taken from the latest `sessionInfo`); the record is removed after notification, so the
+  same idle is never reported twice;
+- one watcher per target: a repeated `sessions_prompt` to the same target resets/replaces the
+  watcher; self-delegation (initiator === target) is never watched;
+- watchers are persisted atomically and resumed on plugin startup (`session-watchers.json` next to
+  `agent-sessions.json`; `watchersFile` overrides). On dispose only the timer stops; records stay
+  persisted for the next instance.
+
+Disable per call with `notify: false`, or globally with plugin option `notifyOnComplete: false`.
+The tool output adds `watch: scheduled` when a watcher was started.
 
 **Delegated-session registry.** After `ctx.session.prompt` succeeds, the resolved target `sessionID`
 (including when the target was found by `title`/`pick`) is recorded in
@@ -220,6 +244,10 @@ Add the plugin to your project's `.opencode/opencode.jsonc` (see `examples/openc
 | `agentSessionsFile` | `<notebookDir>/agent-sessions.json` | Delegated-sessions registry marked after successful `sessions_prompt`; `~` expanded, relative resolves against project dir |
 | `agentSessionsTtlMs` | `604800000` (7 дней) | TTL записей реестра делегированных сессий; `0` отключает TTL |
 | `agentSessionsMax` | `500` | Максимум записей в реестре (старые вытесняются) |
+| `notifyOnComplete` | `true` | Слать уведомление в сессию-инициатор после завершения делегированной сессии; `false` отключает watcher глобально |
+| `watchIntervalMs` | `20000` | Интервал опроса `ctx.session.get` watcher'ом (мс) |
+| `watchTimeoutMs` | `7200000` (2 часа) | Таймаут ожидания завершения; после него одно уведомление «не дождался завершения» |
+| `watchersFile` | `<notebookDir>/session-watchers.json` | Файл персистентности активных watcher'ов (рядом с `agent-sessions.json`); переживает рестарт плагина |
 | `projectRoots` / `roots` | `["~/Workplace"]` | Project registry roots; `projectRoots` wins over `roots`, both win over env |
 
 ### Environment
@@ -297,10 +325,12 @@ npm run typecheck # tsc --noEmit
 - `test/sessions_core.test.ts` covers pure logic: DB path resolution, timestamp normalization,
   API/DB session mapping, filters/sorting/limits, title/pick resolution and errors, activity
   derivation, formatting, notebook paths/roots scanning/merge/render/resolveProject, and
-  delegated-sessions registry normalize/prune/merge/atomic write.
+  delegated-sessions registry normalize/prune/merge/atomic write, and watcher state machine
+  (busy→idle, already-idle grace, timeout, repeat prompt reset, persistence/resume).
 - `test/sessions_plugin.test.ts` exercises the real plugin `setup` with a fake `ctx.tool`/`ctx.session`
   and a temporary SQLite `session_v2` fixture: list from DB, API fallback and pagination guard,
   prompt validation/delivery modes, delegated-session registry writing (success only, custom path),
+  completion watcher integration (busy→idle notification, notify=false / notifyOnComplete=false),
   status, notebook refresh/set/show, persistence, annotation in list/status/prompt errors, and note
   preservation across refresh. No real OpenCode DB is used.
 

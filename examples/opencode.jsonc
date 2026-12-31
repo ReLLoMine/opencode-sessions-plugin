@@ -20,6 +20,11 @@
         // Can also be set via env OPENCODE_SESSIONS_ROOTS (colon-separated on Linux/macOS,
         // semicolon-separated on Windows), e.g. "~/Workplace:~/Projects".
         "projectRoots": ["~/Workplace"]
+        // Completion watcher: sessions_prompt notifies the calling session when the target finishes
+        // "notifyOnComplete": true,
+        // "watchIntervalMs": 20000,
+        // "watchTimeoutMs": 7200000,
+        // "watchersFile": ".tools/session-watchers.json"
       }
     }
   ]

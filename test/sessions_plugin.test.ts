@@ -156,12 +156,22 @@ async function runTool(
   tools: Map<string, any>,
   name: string,
   input: Record<string, unknown>,
+  context: Record<string, unknown> = {},
 ): Promise<string> {
   const tool = tools.get(name);
   assert.ok(tool, `tool ${name} must be registered`);
-  const res = await tool.execute(input, { signal: new AbortController().signal });
+  const res = await tool.execute(input, { signal: new AbortController().signal, ...context });
   assert.equal(typeof res?.content, "string");
   return res.content as string;
+}
+
+async function waitFor(fn: () => boolean, timeoutMs = 3000): Promise<void> {
+  const start = Date.now();
+  while (Date.now() - start < timeoutMs) {
+    if (fn()) return;
+    await new Promise((r) => setTimeout(r, 10));
+  }
+  throw new Error("waitFor timed out");
 }
 
 test("plugin: registers id, sessions namespace and list/prompt/status/notebook tools", async () => {
@@ -765,6 +775,140 @@ test("plugin: sessions_prompt marks registry before prompt and rolls back on fai
     );
     await assert.rejects(runTool(alt.tools, "prompt", { sessionID: "ses_fail2", text: "go" }), /fresh prompt rejected/);
     assert.equal(existsSync(fresh), false);
+  } finally {
+    rmSync(base, { recursive: true, force: true });
+  }
+});
+
+test("plugin: sessions_prompt watcher notifies calling session after target busy->idle", async () => {
+  const base = mkdtempSync(join(tmpdir(), "sessions-watch-int-"));
+  try {
+    const projectDir = join(base, "pilot");
+    mkdirSync(projectDir, { recursive: true });
+    const now = Date.now();
+    let targetBusy = false;
+    const states = new Map<string, any>([
+      [
+        "ses_init",
+        { id: "ses_init", title: "Pilot", location: { directory: projectDir }, time: { created: now - 1000, updated: now, idle: now - 100 }, outcome: "succeeded" },
+      ],
+      [
+        "ses_target",
+        {
+          id: "ses_target",
+          title: "Delegated Worker",
+          location: { directory: projectDir },
+          time: { created: now - 1000, updated: now, busy: now - 500, idle: now - 200 },
+          outcome: "succeeded",
+        },
+      ],
+    ]);
+    const promptCalls: any[] = [];
+    const { tools, calls, cleanup } = await setupPlugin(
+      { sessionsDb: join(base, "missing.db"), notebookDir: ".tg-agent", watchIntervalMs: 20, watchTimeoutMs: 60_000 },
+      projectDir,
+      {
+        get: async ({ sessionID }: any) => {
+          const st = states.get(sessionID);
+          if (!st) throw new Error(`not found: ${sessionID}`);
+          if (sessionID === "ses_target" && targetBusy) {
+            return { ...st, time: { ...st.time, busy: Date.now(), idle: st.time.idle } };
+          }
+          return st;
+        },
+        prompt: async (input: any) => {
+          promptCalls.push(input);
+          if (input.sessionID === "ses_target") targetBusy = true;
+          return { id: `m${promptCalls.length}`, type: "user", delivery: input.delivery };
+        },
+      },
+    );
+    try {
+      const out = await runTool(tools, "prompt", { sessionID: "ses_target", text: "do work" }, { sessionID: "ses_init" });
+      assert.match(out, /^prompted: ses_target$/m);
+      assert.match(out, /^watch: scheduled$/m);
+      // Wait until watcher polls and observes busy.
+      await waitFor(() => calls.get.filter((c: any) => c.sessionID === "ses_target").length >= 2);
+      await new Promise((r) => setTimeout(r, 40));
+
+      // Target finishes: idle timestamp is after prompt time, outcome updated.
+      targetBusy = false;
+      const st = states.get("ses_target");
+      states.set("ses_target", {
+        ...st,
+        time: { ...st.time, busy: Date.now() - 10, idle: Date.now() + 1000 },
+        outcome: "succeeded",
+      });
+      await waitFor(() => promptCalls.some((p) => p.sessionID === "ses_init"));
+      const notice = promptCalls.find((p) => p.sessionID === "ses_init")!;
+      assert.equal(
+        notice.text,
+        "[sessions] Делегированная сессия «Delegated Worker» (ses_target) завершила работу: outcome=succeeded. " +
+          "Проверь результат (sessions_status) и реши, что сообщить в чат.",
+      );
+      await new Promise((r) => setTimeout(r, 60));
+      assert.equal(promptCalls.filter((p) => p.sessionID === "ses_init").length, 1, "no duplicate notification");
+      const wf = JSON.parse(readFileSync(join(projectDir, ".tg-agent", "session-watchers.json"), "utf8"));
+      assert.deepEqual(wf.watchers, {});
+    } finally {
+      await cleanup();
+    }
+  } finally {
+    rmSync(base, { recursive: true, force: true });
+  }
+});
+
+test("plugin: sessions_prompt watcher can be disabled via notify=false or notifyOnComplete=false", async () => {
+  const base = mkdtempSync(join(tmpdir(), "sessions-watch-off-"));
+  try {
+    const projectDir = join(base, "pilot");
+    mkdirSync(projectDir, { recursive: true });
+    const now = Date.now();
+    const mkFake = () => ({
+      get: async ({ sessionID }: any) => ({
+        id: sessionID,
+        title: sessionID === "ses_t" ? "Worker" : "Pilot",
+        location: { directory: projectDir },
+        time: { created: now, updated: now, idle: now },
+        outcome: "succeeded",
+      }),
+      prompt: async (input: any) => {
+        fakePrompts.push(input);
+        return { id: "m1", type: "user", delivery: input.delivery };
+      },
+    });
+    let fakePrompts: any[] = [];
+    const one = await setupPlugin(
+      { sessionsDb: join(base, "missing.db"), notebookDir: ".tg-agent", watchIntervalMs: 15 },
+      projectDir,
+      mkFake(),
+    );
+    try {
+      fakePrompts = [];
+      const out = await runTool(one.tools, "prompt", { sessionID: "ses_t", text: "go", notify: false }, { sessionID: "ses_init" });
+      assert.match(out, /^prompted: ses_t$/m);
+      assert.doesNotMatch(out, /watch: scheduled/);
+      await new Promise((r) => setTimeout(r, 60));
+      assert.equal(fakePrompts.filter((p) => p.sessionID === "ses_init").length, 0);
+    } finally {
+      await one.cleanup();
+    }
+
+    fakePrompts = [];
+    const off = await setupPlugin(
+      { sessionsDb: join(base, "missing.db"), notebookDir: ".tg-agent", watchIntervalMs: 15, notifyOnComplete: false },
+      projectDir,
+      mkFake(),
+    );
+    try {
+      const out = await runTool(off.tools, "prompt", { sessionID: "ses_t", text: "go" }, { sessionID: "ses_init" });
+      assert.match(out, /^prompted: ses_t$/m);
+      assert.doesNotMatch(out, /watch: scheduled/);
+      await new Promise((r) => setTimeout(r, 60));
+      assert.equal(fakePrompts.filter((p) => p.sessionID === "ses_init").length, 0);
+    } finally {
+      await off.cleanup();
+    }
   } finally {
     rmSync(base, { recursive: true, force: true });
   }

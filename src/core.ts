@@ -50,6 +50,14 @@ export interface SessionsPluginOptions {
   agentSessionsTtlMs?: number | string;
   /** Max entries kept in the delegated-session registry (default 500). */
   agentSessionsMax?: number | string;
+  /** Track delegated target sessions and notify the initiating session on completion (default true). */
+  notifyOnComplete?: boolean;
+  /** Watcher poll interval in ms (default 20000). */
+  watchIntervalMs?: number | string;
+  /** Watcher timeout in ms (default 2 hours). */
+  watchTimeoutMs?: number | string;
+  /** Persisted watcher file (default session-watchers.json next to agent-sessions.json). */
+  watchersFile?: string;
   /** Directories whose immediate subdirectories are registered projects (default ~/Workplace). */
   projectRoots?: string[] | string;
   /** Alias for projectRoots. */
@@ -619,6 +627,8 @@ export interface PromptResult {
 export interface PromptInput extends ResolveInput {
   text?: unknown;
   steer?: unknown;
+  /** Set false to disable completion watcher/notification for this call. */
+  notify?: unknown;
 }
 
 export async function promptSession(

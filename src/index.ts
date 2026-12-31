@@ -16,6 +16,7 @@ import {
   showNotebook,
   type SessionsPluginOptions,
 } from "./core.ts";
+import { createWatcherForContext, resolveWatcherOptions } from "./watcher.ts";
 
 const NOTEBOOK_ACTIONS = ["show", "refresh", "set_session", "set_project"] as const;
 type NotebookAction = (typeof NOTEBOOK_ACTIONS)[number];
@@ -36,6 +37,9 @@ export default Plugin.define({
   id: "opencode-sessions-plugin",
   async setup(ctx) {
     const options = ((ctx.options ?? {}) as SessionsPluginOptions) ?? {};
+    const watcherCfg = resolveWatcherOptions(options);
+    const watcher = watcherCfg.notifyOnComplete ? createWatcherForContext(ctx as any, options) : undefined;
+    watcher?.resume();
 
     const tools = await ctx.tool.transform((editor) => {
       editor.namespace({
@@ -89,7 +93,11 @@ export default Plugin.define({
           "before calling ctx.session.prompt. steer default true sends delivery:'steer' (like opencode run --session); " +
           "steer=false omits delivery and lets OpenCode use its normal default. On success records the target session " +
           "in the delegated-sessions registry (<notebookDir>/agent-sessions.json, option agentSessionsFile) so tg-agent " +
-          "knows it is an agent-owned session. Returns immediately after enqueueing; " +
+          "knows it is an agent-owned session. Unless notify=false, starts a background watcher for the target session " +
+          "(polls ctx.session.get every ~20s): waits for busy then idle (or a new idle/outcome after prompt), and sends a " +
+          "'[sessions] Делегированная сессия … завершила работу: outcome=…' prompt back into the calling session so it " +
+          "can decide what to report; timeout (default 2h) sends a single 'не дождался завершения' notice. " +
+          "One watcher per target (repeat prompt resets it); self-delegation is not watched. Returns immediately after enqueueing; " +
           "use sessions_status to inspect the target session.",
         input: {
           type: "object",
@@ -110,14 +118,41 @@ export default Plugin.define({
               description:
                 "true (default): delivery 'steer' (interject into a running session); false: omit delivery (OpenCode default)",
             },
+            notify: {
+              type: "boolean",
+              description:
+                "Notify the calling session when the delegated session finishes (default true; false disables/resets watcher for this target)",
+            },
           },
           required: ["text"],
           additionalProperties: false,
         },
         options: { namespace: "sessions", codemode: true },
-        execute: async (rawInput: any) => {
-          const result = await promptSession(ctx, options, (rawInput ?? {}) as any);
-          return { content: formatPromptResult(result) };
+        execute: async (rawInput: any, context: any) => {
+          const input = (rawInput ?? {}) as Record<string, any>;
+          const result = await promptSession(ctx, options, input as any);
+          const notifyEnabled = resolveWatcherOptions(options).notifyOnComplete && input.notify !== false;
+          const callerID = oneLine(context?.sessionID);
+          const targetID = oneLine(result.session.id);
+          let watchLine = "";
+          if (notifyEnabled && callerID && targetID && callerID !== targetID && watcher) {
+            const rec = watcher.schedule({
+              targetID,
+              initiatorID: callerID,
+              title: result.session.title,
+              baseline: {
+                busy: result.session.busy,
+                idle: result.session.idle,
+                updated: result.session.updated,
+                outcome: result.session.outcome,
+                archived: result.session.archived,
+              },
+            });
+            if (rec) watchLine = "\nwatch: scheduled";
+          } else if (watcher && (!notifyEnabled || callerID === targetID)) {
+            watcher.cancel(targetID);
+          }
+          return { content: formatPromptResult(result) + watchLine };
         },
       });
 
@@ -220,6 +255,7 @@ export default Plugin.define({
     });
 
     return async () => {
+      watcher?.dispose();
       await tools.dispose().catch(() => undefined);
     };
   },

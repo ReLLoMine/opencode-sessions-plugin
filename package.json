@@ -7,7 +7,7 @@
     ".": "./src/index.ts"
   },
   "scripts": {
-    "test": "node --experimental-transform-types --test test/sessions_core.test.ts test/sessions_plugin.test.ts",
+    "test": "node --experimental-transform-types --test test/sessions_core.test.ts test/sessions_plugin.test.ts test/watcher.test.ts",
     "typecheck": "tsc --noEmit"
   },
   "devDependencies": {
